@@ -67,13 +67,23 @@ impl SuperVersions {
         self.len().saturating_sub(1)
     }
 
-    pub fn maintenance(&mut self, folder: &Path, gc_watermark: SeqNo) -> crate::Result<()> {
+    /// Removes the versions that no snapshot needs anymore, and returns them.
+    ///
+    /// Drop them after releasing all locks: the last reference to a version frees its memtable,
+    /// which can take milliseconds.
+    pub fn maintenance(
+        &mut self,
+        folder: &Path,
+        gc_watermark: SeqNo,
+    ) -> crate::Result<Vec<SuperVersion>> {
+        let mut removed = vec![];
+
         if gc_watermark == 0 {
-            return Ok(());
+            return Ok(removed);
         }
 
         if self.free_list_len() < 1 {
-            return Ok(());
+            return Ok(removed);
         }
 
         log::trace!("Running manifest GC with watermark={gc_watermark}");
@@ -95,13 +105,13 @@ impl SuperVersions {
                     crate::file::retry_transient_io(|| std::fs::remove_file(&path))?;
                 }
 
-                self.0.pop_front();
+                removed.extend(self.0.pop_front());
             }
         }
 
         log::trace!("Manifest GC done, version length now {}", self.0.len());
 
-        Ok(())
+        Ok(removed)
     }
 
     /// Modifies the level manifest atomically.
@@ -355,6 +365,32 @@ mod tests {
         history.maintenance(Path::new("."), 3)?;
 
         assert_eq!(history.len(), 1);
+
+        Ok(())
+    }
+
+    #[test]
+    fn super_version_gc_leaves_freeing_to_the_caller() -> crate::Result<()> {
+        let mut history = SuperVersions::new(Version::new(0, crate::TreeType::Standard));
+
+        for seqno in 1..4 {
+            history.append_version(SuperVersion {
+                active_memtable: Arc::new(Memtable::new(seqno)),
+                seqno,
+                ..history.latest_version()
+            });
+        }
+
+        let removed = history.maintenance(Path::new("."), 3)?;
+
+        assert_eq!(
+            vec![0, 1],
+            removed.iter().map(|x| x.seqno).collect::<Vec<_>>(),
+        );
+        assert!(removed
+            .iter()
+            .all(|x| Arc::strong_count(&x.active_memtable) == 1));
+        assert_eq!(2, history.len());
 
         Ok(())
     }
