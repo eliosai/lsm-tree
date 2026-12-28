@@ -8,7 +8,7 @@ use crate::{
     ValueType,
 };
 use crossbeam_skiplist::SkipMap;
-use std::ops::RangeBounds;
+use std::ops::{Bound, RangeBounds};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
 pub use crate::tree::inner::MemtableId;
@@ -113,15 +113,13 @@ impl Memtable {
         //
         let lower_bound = InternalKey::new(key, seqno - 1, ValueType::Value);
 
-        let mut iter = self
-            .items
-            .range(lower_bound..)
-            .take_while(|entry| &*entry.key().user_key == key);
-
-        iter.next().map(|entry| InternalValue {
-            key: entry.key().clone(),
-            value: entry.value().clone(),
-        })
+        self.items
+            .lower_bound(Bound::Included(&lower_bound))
+            .filter(|entry| &*entry.key().user_key == key)
+            .map(|entry| InternalValue {
+                key: entry.key().clone(),
+                value: entry.value().clone(),
+            })
     }
 
     /// Gets approximate size of memtable in bytes.
