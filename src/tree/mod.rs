@@ -155,23 +155,13 @@ impl AbstractTree for Tree {
     }
 
     fn get_internal_entry(&self, key: &[u8], seqno: SeqNo) -> crate::Result<Option<InternalValue>> {
-        #[expect(clippy::expect_used, reason = "lock is expected to not be poisoned")]
-        let super_version = self
-            .version_history
-            .read()
-            .expect("lock is poisoned")
-            .get_version_for_snapshot(seqno);
+        let super_version = self.get_version_for_snapshot(seqno);
 
         Self::get_internal_entry_from_version(&super_version, key, seqno)
     }
 
     fn current_version(&self) -> Version {
-        #[expect(clippy::expect_used, reason = "lock is expected to not be poisoned")]
-        self.version_history
-            .read()
-            .expect("poisoned")
-            .latest_version()
-            .version
+        self.latest_version.load().version.clone()
     }
 
     fn get_flush_lock(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -264,6 +254,7 @@ impl AbstractTree for Tree {
     fn clear(&self) -> crate::Result<()> {
         let config = self.tree_config();
         let mut versions = self.get_version_history_lock();
+        versions.hide_latest_version();
 
         versions.upgrade_version(
             &config.path,
@@ -330,13 +321,7 @@ impl AbstractTree for Tree {
     }
 
     fn sealed_memtable_count(&self) -> usize {
-        #[expect(clippy::expect_used, reason = "lock is expected to not be poisoned")]
-        self.version_history
-            .read()
-            .expect("lock is poisoned")
-            .latest_version()
-            .sealed_memtables
-            .len()
+        self.latest_version.load().sealed_memtables.len()
     }
 
     fn flush_to_tables(
@@ -543,12 +528,7 @@ impl AbstractTree for Tree {
     }
 
     fn active_memtable(&self) -> Arc<Memtable> {
-        #[expect(clippy::expect_used, reason = "lock is expected to not be poisoned")]
-        self.version_history
-            .read()
-            .expect("lock is poisoned")
-            .latest_version()
-            .active_memtable
+        self.latest_version.load().active_memtable.clone()
     }
 
     #[expect(clippy::significant_drop_tightening)]
@@ -763,12 +743,20 @@ impl Tree {
         None
     }
 
-    pub(crate) fn get_version_for_snapshot(&self, seqno: SeqNo) -> SuperVersion {
+    /// Returns the version a snapshot reads: almost always the latest, which needs no lock.
+    pub(crate) fn get_version_for_snapshot(
+        &self,
+        seqno: SeqNo,
+    ) -> arc_swap::Guard<Arc<SuperVersion>> {
+        let latest = self.latest_version.load();
+
+        if latest.seqno < seqno {
+            return latest;
+        }
+
         #[expect(clippy::expect_used, reason = "lock is expected to not be poisoned")]
-        self.version_history
-            .read()
-            .expect("lock is poisoned")
-            .get_version_for_snapshot(seqno)
+        let version_history = self.version_history.read().expect("lock is poisoned");
+        arc_swap::Guard::from_inner(Arc::new(version_history.get_version_for_snapshot(seqno)))
     }
 
     /// Normalizes a user-provided range into owned `Bound<Slice>` values.
@@ -884,12 +872,7 @@ impl Tree {
         seqno: SeqNo,
         ephemeral: Option<(Arc<Memtable>, SeqNo)>,
     ) -> impl DoubleEndedIterator<Item = crate::Result<KvPair>> + 'static {
-        #[expect(clippy::expect_used, reason = "lock is expected to not be poisoned")]
-        let super_version = self
-            .version_history
-            .read()
-            .expect("lock is poisoned")
-            .get_version_for_snapshot(seqno);
+        let super_version = SuperVersion::clone(&self.get_version_for_snapshot(seqno));
 
         Self::create_internal_range(super_version, range, seqno, ephemeral).map(|item| match item {
             Ok(kv) => Ok((kv.key.user_key, kv.value)),
@@ -916,13 +899,10 @@ impl Tree {
     #[doc(hidden)]
     #[must_use]
     pub fn append_entry(&self, value: InternalValue) -> (u64, u64) {
+        // NOTE: While we hold the lock, the memtable cannot be sealed
         #[expect(clippy::expect_used, reason = "lock is expected to not be poisoned")]
-        self.version_history
-            .read()
-            .expect("lock is poisoned")
-            .latest_version()
-            .active_memtable
-            .insert(value)
+        let _lock = self.version_history.read().expect("lock is poisoned");
+        self.latest_version.load().active_memtable.insert(value)
     }
 
     /// Recovers previous state, by loading the level manifest, tables and blob files.
@@ -991,12 +971,15 @@ impl Tree {
             );
         }
 
+        let version_history = SuperVersions::new(version);
+
         let inner = TreeInner {
             id: tree_id,
             memtable_id_counter: SequenceNumberCounter::new(1),
             table_id_counter: SequenceNumberCounter::new(highest_table_id + 1),
             blob_file_id_counter: SequenceNumberCounter::default(),
-            version_history: Arc::new(RwLock::new(SuperVersions::new(version))),
+            latest_version: version_history.latest(),
+            version_history: Arc::new(RwLock::new(version_history)),
             stop_signal: StopSignal::default(),
             config: Arc::new(config),
             major_compaction_lock: RwLock::default(),

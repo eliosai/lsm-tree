@@ -6,9 +6,10 @@ use crate::{
     compaction::state::CompactionState,
     config::Config,
     stop_signal::StopSignal,
-    version::{persist_version, SuperVersions, Version},
+    version::{persist_version, SuperVersion, SuperVersions, Version},
     SequenceNumberCounter, TableId,
 };
+use arc_swap::ArcSwap;
 use std::sync::{atomic::AtomicU64, Arc, Mutex, RwLock};
 
 #[cfg(feature = "metrics")]
@@ -48,6 +49,9 @@ pub struct TreeInner {
 
     pub(crate) version_history: Arc<RwLock<SuperVersions>>,
 
+    /// The latest version of the version history, for reading it without the lock
+    pub(crate) latest_version: Arc<ArcSwap<SuperVersion>>,
+
     pub(crate) compaction_state: Arc<Mutex<CompactionState>>,
 
     /// Tree configuration
@@ -71,6 +75,10 @@ pub struct TreeInner {
     pub metrics: Arc<Metrics>,
 }
 
+// NOTE: `ArcSwap` does not promise this, but a version is only ever replaced as a whole,
+// so a panic cannot leave a broken one behind
+impl std::panic::RefUnwindSafe for TreeInner {}
+
 impl TreeInner {
     pub(crate) fn create_new(config: Config) -> crate::Result<Self> {
         let version = Version::new(
@@ -82,6 +90,7 @@ impl TreeInner {
             },
         );
         persist_version(&config.path, &version)?;
+        let version_history = SuperVersions::new(version);
 
         Ok(Self {
             id: get_next_tree_id(),
@@ -89,7 +98,8 @@ impl TreeInner {
             table_id_counter: SequenceNumberCounter::default(),
             blob_file_id_counter: SequenceNumberCounter::default(),
             config: Arc::new(config),
-            version_history: Arc::new(RwLock::new(SuperVersions::new(version))),
+            latest_version: version_history.latest(),
+            version_history: Arc::new(RwLock::new(version_history)),
             stop_signal: StopSignal::default(),
             major_compaction_lock: RwLock::default(),
             flush_lock: Mutex::default(),

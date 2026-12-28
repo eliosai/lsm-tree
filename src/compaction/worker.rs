@@ -539,6 +539,11 @@ fn merge_tables(
     let mut version_history_lock = opts.version_history.write().expect("lock is poisoned");
     log::trace!("Acquired super version write lock");
 
+    // NOTE: Without a filter, the tables we write hold the same data for every snapshot
+    if opts.config.compaction_filter_factory.is_some() {
+        version_history_lock.hide_latest_version();
+    }
+
     // NOTE: Check for race condition - https://github.com/fjall-rs/fjall/issues/287
     //
     // We held no lock while doing the actual merge, so the version may have been swapped out
@@ -656,6 +661,8 @@ fn drop_tables(
     log::debug!("Dropping tables: {ids_to_drop:?}");
 
     let mut dropped_blob_files = vec![];
+
+    version_history_lock.hide_latest_version();
 
     // IMPORTANT: Write the manifest with the removed tables first
     // Otherwise the table files are deleted, but are still referenced!

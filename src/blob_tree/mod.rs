@@ -16,7 +16,7 @@ use crate::{
     table::Table,
     tree::inner::MemtableId,
     value::InternalValue,
-    version::Version,
+    version::{SuperVersion, Version},
     vlog::{Accessor, BlobFile, BlobFileWriter},
     Cache, Config, Memtable, SeqNo, TableId, TreeId, UserKey, UserValue,
 };
@@ -213,7 +213,7 @@ impl AbstractTree for BlobTree {
     ) -> Box<dyn DoubleEndedIterator<Item = IterGuardImpl> + Send + 'static> {
         use crate::range::prefix_to_range;
 
-        let super_version = self.index.get_version_for_snapshot(seqno);
+        let super_version = SuperVersion::clone(&self.index.get_version_for_snapshot(seqno));
         let tree = self.clone();
 
         let range = prefix_to_range(prefix.as_ref());
@@ -237,7 +237,7 @@ impl AbstractTree for BlobTree {
         seqno: SeqNo,
         index: Option<(Arc<Memtable>, SeqNo)>,
     ) -> Box<dyn DoubleEndedIterator<Item = IterGuardImpl> + Send + 'static> {
-        let super_version = self.index.get_version_for_snapshot(seqno);
+        let super_version = SuperVersion::clone(&self.index.get_version_for_snapshot(seqno));
         let tree = self.clone();
 
         Box::new(
@@ -272,6 +272,7 @@ impl AbstractTree for BlobTree {
     fn clear(&self) -> crate::Result<()> {
         let config = self.tree_config();
         let mut versions = self.get_version_history_lock();
+        versions.hide_latest_version();
 
         versions.upgrade_version(
             &config.path,
@@ -599,13 +600,7 @@ impl AbstractTree for BlobTree {
     fn get<K: AsRef<[u8]>>(&self, key: K, seqno: SeqNo) -> crate::Result<Option<crate::UserValue>> {
         let key = key.as_ref();
 
-        #[expect(clippy::expect_used, reason = "lock is expected to not be poisoned")]
-        let super_version = self
-            .index
-            .version_history
-            .read()
-            .expect("lock is poisoned")
-            .get_version_for_snapshot(seqno);
+        let super_version = self.index.get_version_for_snapshot(seqno);
 
         let Some(item) = crate::Tree::get_internal_entry_from_version(&super_version, key, seqno)?
         else {

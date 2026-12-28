@@ -8,6 +8,7 @@ use crate::{
     version::{persist_version, Version},
     SeqNo, SequenceNumberCounter,
 };
+use arc_swap::ArcSwap;
 use std::{collections::VecDeque, path::Path, sync::Arc};
 
 /// A super version is a point-in-time snapshot of memtables and a [`Version`] (list of disk files)
@@ -26,11 +27,12 @@ pub struct SuperVersion {
     pub(crate) seqno: SeqNo,
 }
 
-pub struct SuperVersions(VecDeque<SuperVersion>);
+/// The versions, oldest first, and the latest one again, for readers that do not take the lock
+pub struct SuperVersions(VecDeque<SuperVersion>, Arc<ArcSwap<SuperVersion>>);
 
 impl SuperVersions {
     pub fn new(version: Version) -> Self {
-        Self(
+        Self::from_versions(
             vec![SuperVersion {
                 active_memtable: Arc::new(Memtable::new(0)),
                 sealed_memtables: Arc::default(),
@@ -39,6 +41,32 @@ impl SuperVersions {
             }]
             .into(),
         )
+    }
+
+    /// # Panics
+    ///
+    /// Panics if there is no version.
+    fn from_versions(versions: VecDeque<SuperVersion>) -> Self {
+        #[expect(clippy::expect_used, reason = "SuperVersion is expected to exist")]
+        let latest = versions.back().cloned().expect("should have a version");
+        Self(versions, Arc::new(ArcSwap::from_pointee(latest)))
+    }
+
+    /// Returns where the latest version can be read without the lock.
+    pub(crate) fn latest(&self) -> Arc<ArcSwap<SuperVersion>> {
+        self.1.clone()
+    }
+
+    /// Makes snapshots wait for the lock until the next version is in place.
+    ///
+    /// Needed before allocating the seqno of a version that does not contain the same data:
+    /// other writers can make a higher seqno visible before the version is written, and a snapshot
+    /// with that seqno must not read the version before.
+    pub(crate) fn hide_latest_version(&self) {
+        self.1.store(Arc::new(SuperVersion {
+            seqno: SeqNo::MAX,
+            ..self.latest_version()
+        }));
     }
 
     pub fn memtable_size_sum(&self) -> u64 {
@@ -156,12 +184,13 @@ impl SuperVersions {
     }
 
     pub fn append_version(&mut self, version: SuperVersion) {
+        self.1.store(Arc::new(version.clone()));
         self.0.push_back(version);
     }
 
     pub fn replace_latest_version(&mut self, version: SuperVersion) {
         if self.0.pop_back().is_some() {
-            self.0.push_back(version);
+            self.append_version(version);
         }
     }
 
@@ -212,7 +241,7 @@ mod tests {
 
     #[test]
     fn super_version_gc_above_watermark() -> crate::Result<()> {
-        let mut history = SuperVersions(
+        let mut history = SuperVersions::from_versions(
             vec![
                 SuperVersion {
                     active_memtable: Arc::new(Memtable::new(0)),
@@ -245,7 +274,7 @@ mod tests {
 
     #[test]
     fn super_version_gc_below_watermark_simple() -> crate::Result<()> {
-        let mut history = SuperVersions(
+        let mut history = SuperVersions::from_versions(
             vec![
                 SuperVersion {
                     active_memtable: Arc::new(Memtable::new(0)),
@@ -278,7 +307,7 @@ mod tests {
 
     #[test]
     fn super_version_gc_below_watermark_simple_2() -> crate::Result<()> {
-        let mut history = SuperVersions(
+        let mut history = SuperVersions::from_versions(
             vec![
                 SuperVersion {
                     active_memtable: Arc::new(Memtable::new(0)),
@@ -317,7 +346,7 @@ mod tests {
 
     #[test]
     fn super_version_gc_below_watermark_keep() -> crate::Result<()> {
-        let mut history = SuperVersions(
+        let mut history = SuperVersions::from_versions(
             vec![
                 SuperVersion {
                     active_memtable: Arc::new(Memtable::new(0)),
@@ -344,7 +373,7 @@ mod tests {
 
     #[test]
     fn super_version_gc_below_watermark_shadowed() -> crate::Result<()> {
-        let mut history = SuperVersions(
+        let mut history = SuperVersions::from_versions(
             vec![
                 SuperVersion {
                     active_memtable: Arc::new(Memtable::new(0)),
